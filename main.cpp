@@ -50,6 +50,48 @@ static const UINT WM_APP_RIBBON  = WM_APP + 2;   // 리본 명령은 콜백 밖�
 static const UINT WM_APP_ENDTAB  = WM_APP + 3;   // 탭 이름 편집 상자가 포커스를 잃음
 static const UINT WM_APP_NAV     = WM_APP + 4;   // wp=Node*, lp=PIDL(받는 쪽이 해제). 셸 콜백 밖에서 이동
 static const ULONG_PTR COPY_OPEN = 0x4545;       // WM_COPYDATA: 다른 프로세스가 폴더를 새 탭으로 열어 달라고 함
+static const UINT WM_APP_FALLBACK = WM_APP + 6;  // wp=Node*: 넘겨받은 경로를 못 열었다 → 탭을 닫고 탐색기로
+static const UINT WM_APP_TOEXPLORER = WM_APP + 7; // wp=Node*, lp=std::wstring*(파싱 이름, 받는 쪽이 delete): 가상 폴더 → 탐색기로
+
+// ---- 탐색기에 맡길 가상 폴더 (SPEC §10) ---------------------------------------------
+// 제어판·장치 및 프린터·네트워크 연결 같은 셸 가상 폴더는 우리 Pane(ExplorerBrowser)에서 제대로
+// 동작하지 않거나 탐색기 창 기능에 기댄다 → 원래 탐색기로 연다. 파일 시스템 폴더(C:\…, \\서버)와
+// 아래 목록(Pane에서 잘 되는 가상 폴더)은 그대로 이 앱에서. 판정은 파싱 이름의 첫 ::{CLSID}.
+static const wchar_t* const kVirtualOk[] = {
+    L"20D04FE0-3AEA-1069-A2D8-08002B30309D",   // 내 PC
+    L"679F85CB-0220-4080-B29B-5540CC05AAB6",   // 즐겨찾기(바로 가기)
+    L"F874310E-B6B7-47DC-BC84-B9E6B38F5903",   // 홈 (Win11)
+    L"F02C1A0D-BE21-4350-88B0-7367FC96EF3C",   // 네트워크
+    L"645FF040-5081-101B-9F08-00AA002F954E",   // 휴지통
+    L"031E4825-7B94-4DC3-B131-E946B44C8DD5",   // 라이브러리
+    L"018D5C66-4533-4307-9B53-224DE2ED1FE6",   // OneDrive
+    L"59031A47-3F72-44A7-89C5-5595FE6B30EE",   // 사용자 폴더
+    L"9343812E-1C37-4A49-A12E-4B2D810D956B",   // 검색 결과
+};
+
+static bool NeedsExplorerName(const std::wstring& parsing) {
+    if (parsing.size() < 5 || parsing.compare(0, 3, L"::{") != 0) return false;   // 경로, UNC, 바탕 화면
+    size_t e = parsing.find(L'}', 3);
+    if (e == std::wstring::npos) return false;
+    std::wstring id = parsing.substr(3, e - 3);
+    for (const wchar_t* ok : kVirtualOk) if (!_wcsicmp(id.c_str(), ok)) return false;
+    return true;
+}
+
+// 파일 시스템이 아니고 위 목록에도 없으면 true. name에 파싱 이름 (탐색기에 넘길 인자).
+static bool NeedsExplorer(PCIDLIST_ABSOLUTE p, std::wstring* name = nullptr) {
+    if (!p || ILIsEmpty(p)) return false;
+    IShellItem* si = nullptr;
+    SFGAOF at = 0;
+    if (SUCCEEDED(SHCreateItemFromIDList(p, IID_PPV_ARGS(&si)))) { si->GetAttributes(SFGAO_FILESYSTEM, &at); si->Release(); }
+    if (at & SFGAO_FILESYSTEM) return false;
+    PWSTR s = nullptr;
+    if (FAILED(SHGetNameFromIDList(p, SIGDN_DESKTOPABSOLUTEPARSING, &s))) return false;
+    std::wstring n = s;
+    CoTaskMemFree(s);
+    if (name) *name = n;
+    return NeedsExplorerName(n);
+}
 
 // 색 토큰. SPEC §12: 시스템 라이트/다크를 따라 ApplyPalette가 바꾼다.
 struct Palette { COLORREF strip, active, hover, text, dim, sep, gap, box, border, hot, hot2; };
@@ -102,6 +144,7 @@ struct Node {
     std::wstring query;              // 검색 상자 내용 (Pane별)
     bool  searching = false;         // 검색 결과로 가는 중
     PIDLIST_ABSOLUTE scope = nullptr;   // 검색 범위 (결과 안에서 다시 검색해도 원래 폴더 기준)
+    std::wstring external;           // 다른 프로그램이 열라고 넘긴 경로. 첫 이동이 실패하면 탐색기로 넘긴다 (SPEC §10)
     // Split
     int   dir = DIR_V;
     float ratio = 0.5f;
@@ -163,6 +206,7 @@ static HWND  g_tip = nullptr;            // 탭 툴팁 (포커스 Pane 전체 �
 static std::wstring g_dir, g_ini;
 static bool  g_restore = true;           // 종료 시 탭·분할·경로 저장, 다음 실행 때 복원
 static bool  g_openInTab = true;         // 폴더 열기 = 실행 중인 창의 새 탭 (아니면 새 창)
+static bool  g_starting = true;          // 창을 띄우기 전 (이때 닫히면 세션을 저장하지 않는다)
 static void IniSetInt(const wchar_t* sec, const wchar_t* key, int v);
 
 static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
@@ -179,6 +223,7 @@ static void PaintInfo(HDC dc, RECT r);
 static void ToggleInfo(int mode);
 static void PlacePreview();
 static void StopPreview();
+static void OpenFocusInExplorer();
 static void ThemeWindowTree(HWND root);
 static int g_themePref = 0;   // settings.ini Theme: 0 시스템(기본), 1 라이트, 2 다크
 static void HookView(Node* n, IShellView* sv);
@@ -214,14 +259,25 @@ struct Events : IExplorerBrowserEvents, IDispatch, IServiceProvider, ICommDlgBro
         if (!r) delete this;
         return r;
     }
-    IFACEMETHODIMP OnNavigationPending(PCIDLIST_ABSOLUTE) { return S_OK; }
+    // 주소 표시줄·사이드바·링크 등 어디서 가든, 탐색기에 맡길 가상 폴더면 이동을 취소하고 탐색기로
+    IFACEMETHODIMP OnNavigationPending(PCIDLIST_ABSOLUTE p) {
+        std::wstring name;
+        if (!pane || pane->searching || !NeedsExplorer(p, &name)) return S_OK;
+        pane->external.clear();   // 실패 처리(WM_APP_FALLBACK)와 겹치지 않게
+        PostMessageW(g_main, WM_APP_TOEXPLORER, (WPARAM)pane, (LPARAM)new std::wstring(name));
+        return E_FAIL;            // 이동 취소
+    }
     IFACEMETHODIMP OnViewCreated(IShellView* sv) { if (pane) HookView(pane, sv); return S_OK; }
     IFACEMETHODIMP OnNavigationComplete(PCIDLIST_ABSOLUTE p) {
         if (pane) OnPaneNavigated(pane, p);
         return S_OK;
     }
     IFACEMETHODIMP OnNavigationFailed(PCIDLIST_ABSOLUTE) {
-        if (pane) { pane->pend = -1; pane->searching = false; }
+        if (pane) {
+            pane->pend = -1;
+            pane->searching = false;
+            if (!pane->external.empty()) PostMessageW(g_main, WM_APP_FALLBACK, (WPARAM)pane, 0);   // 콜백 밖에서
+        }
         return S_OK;
     }
     // IDispatch
@@ -270,6 +326,7 @@ static void OnPaneNavigated(Node* n, PCIDLIST_ABSOLUTE p) {
     n->pend = -1;
     if (n->searching) n->searching = false;
     else n->query.clear();              // 검색 결과를 벗어나면 검색어도 지운다 (Win10)
+    n->external.clear();                // 넘겨받은 경로가 열렸다 → 더는 탐색기로 넘길 일 없음
     if (n->tab && n->tab->focus == n) UpdateTabInfo(n->tab);
 }
 
@@ -319,6 +376,18 @@ static void InsertSplit(Tab* t, Node* p, Node* np, int dir) {
     else if (p->parent->a == p) p->parent->a = s;
     else p->parent->b = s;
     p->parent = s; np->parent = s;
+}
+
+static void SetTabOf(Node* n, Tab* t) {
+    if (n->isPane) { n->tab = t; return; }
+    SetTabOf(n->a, t);
+    SetTabOf(n->b, t);
+}
+
+// 탭 합치기: 다른 탭의 트리 sub를 at 옆에 통째로 붙인다 (분할 모양 그대로). sub의 Pane들은 t 소속이 된다.
+static void GraftTree(Tab* t, Node* at, Node* sub, int dir) {
+    InsertSplit(t, at, sub, dir);
+    SetTabOf(sub, t);
 }
 
 // p를 떼어내고 부모 Split을 형제로 치환한다. p는 해제하지 않는다. 형제를 돌려준다.
@@ -545,6 +614,9 @@ static Node* NewPane(Tab* t, PCIDLIST_ABSOLUTE pidl) {
     RECT rc = {};
     if (FAILED(n->eb->Initialize(n->host, &rc, &fs))) { n->eb->Release(); n->eb = nullptr; return n; }
     n->eb->SetOptions(EBO_NOBORDER);
+    // 폴더별 보기(보기 모드·아이콘 크기·정렬) 기억. 이름이 없으면 이동할 때마다 위 FVM_DETAILS로 돌아간다.
+    // 셸이 HKCU ...\Shell\Bags 에 이 이름으로 폴더마다 저장한다 (탐색기 자체 설정과는 별개).
+    n->eb->SetPropertyBag(L"ExtendedExplorer");
     n->ev = new Events(n);
     n->eb->Advise(n->ev, &n->cookie);
     IUnknown_SetSite(n->eb, static_cast<IServiceProvider*>(n->ev));   // 뷰가 만들어지기 전에
@@ -1379,6 +1451,40 @@ static void CloseTabsRight(int i) {
     if (curGone) SelectTab(i);
 }
 
+// 탭 j를 탭 i의 포커스 Pane 옆에 분할로 붙인다. Pane(브라우저·히스토리)은 그대로 옮겨지고
+// j 탭은 없어진다. i 탭이 선택되고 붙인 쪽 Pane에 포커스.
+static void MergeTab(int j, int i, int dir) {
+    int n = (int)g_tabs.size();
+    if (i == j || i < 0 || j < 0 || i >= n || j >= n) return;
+    Tab* src = g_tabs[j];
+    Tab* dst = g_tabs[i];
+    if (g_tabEditing == src || g_tabEditing == dst) EndTabRename(false, false);
+    if (Tab* c = Cur()) if (c != dst && c != src) ShowTree(c->root, false);
+    Node* f = src->focus;
+    GraftTree(dst, dst->focus, src->root, dir);
+    dst->focus = f;
+    g_tabs.erase(g_tabs.begin() + j);
+    if (src->icon) DestroyIcon(src->icon);
+    delete src;
+    g_cur = -1;   // 지운 탭을 SelectTab이 건드리지 않도록
+    SelectTab(j < i ? i - 1 : i);
+    InvalidateStrip();
+}
+
+// 합치기의 반대: Pane 하나를 떼어 바로 오른쪽 새 탭으로 (마지막 Pane이면 할 일 없음)
+static void DetachPane(Node* p) {
+    Tab* t = p->tab;
+    if (!t || !p->parent) return;
+    Node* sib = RemovePane(t, p);
+    if (t->focus == p) t->focus = FirstLeaf(sib);
+    Tab* nt = new Tab;
+    nt->root = nt->focus = p;
+    p->tab = nt;
+    UpdateTabInfo(t);
+    int ti = (int)(std::find(g_tabs.begin(), g_tabs.end(), t) - g_tabs.begin());
+    InsertTab(ti + 1, nt, true);
+}
+
 // ---- 탭 이름 바꾸기 (SPEC §5) -------------------------------------------------
 static RECT TabRc(int i);
 static RECT CloseRc(int i);
@@ -1429,8 +1535,22 @@ static void TabMenu(int i, POINT screen) {
     AppendMenuW(m, MF_STRING, 4, L"닫기(&C)\tCtrl+F4");
     AppendMenuW(m, MF_STRING | (n > 1 ? 0 : MF_GRAYED), 5, L"다른 탭 모두 닫기(&O)");
     AppendMenuW(m, MF_STRING | (i + 1 < n ? 0 : MF_GRAYED), 6, L"오른쪽 탭 모두 닫기(&R)");
+    // 다른 탭을 이 탭에 분할로 붙이기: 100+j = 오른쪽, 200+j = 아래
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    for (int dir = 0; dir < 2; ++dir) {
+        HMENU sub = CreatePopupMenu();
+        for (int j = 0; j < n; ++j) {
+            if (j == i) continue;
+            std::wstring s = g_tabs[j]->name;
+            for (size_t k = 0; (k = s.find(L'&', k)) != std::wstring::npos; k += 2) s.insert(k, 1, L'&');
+            AppendMenuW(sub, MF_STRING, (dir ? 200 : 100) + j, s.c_str());
+        }
+        AppendMenuW(m, MF_POPUP | (n > 1 ? 0 : MF_GRAYED), (UINT_PTR)sub,
+                    dir ? L"다른 탭을 아래에 붙이기(&B)" : L"다른 탭을 오른쪽에 붙이기(&S)");
+    }
     UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, 0, g_main, nullptr);
-    DestroyMenu(m);
+    DestroyMenu(m);   // 하위 메뉴도 같이 해제된다
+    if (cmd >= 100 && cmd < 300) { MergeTab(cmd % 100, i, cmd >= 200 ? DIR_H : DIR_V); return; }
     switch (cmd) {
     case 1: DuplicateTab(i); break;
     case 2: BeginTabRename(i); break;
@@ -2458,6 +2578,7 @@ static void RibbonExec(UINT id) {
     case cmdOpenPS:        OpenShellHere(L"powershell.exe"); break;
     case cmdOpenCmd:       OpenShellHere(L"cmd.exe"); break;
     case cmdClose:         PostMessageW(g_main, WM_CLOSE, 0, 0); break;
+    case cmdOpenInExplorer: OpenFocusInExplorer(); break;
     case cmdOptimize: case cmdCleanup: case cmdFormat: case cmdEject:
                            DriveCmd(id); break;
     // ponytail: 회전 동사는 셸 이미지 확장(ShellImagePreview)이 있어야 동작
@@ -2474,7 +2595,7 @@ static void RibbonExec(UINT id) {
 // ---- Pane 컨텍스트 메뉴 (SPEC §5, §6) ----------------------------------------
 // 셸 메뉴를 그대로 만들고 우리 항목만 끼운다: 항목 메뉴에 "새 탭에서 열기",
 // 빈 공간 메뉴 끝에 구분선 + 분할 명령.
-enum { PM_FIRST_SHELL = 1, PM_LAST_SHELL = 0x7EFF, PM_NEWTAB = 0x7F00, PM_SPLITV, PM_SPLITH, PM_CLOSEPANE };
+enum { PM_FIRST_SHELL = 1, PM_LAST_SHELL = 0x7EFF, PM_NEWTAB = 0x7F00, PM_SPLITV, PM_SPLITH, PM_CLOSEPANE, PM_DETACH };
 
 static void ShowPaneMenu(Node* n, POINT pt, bool keyboard) {
     IShellView* sv = PaneView(n);
@@ -2509,6 +2630,7 @@ static void ShowPaneMenu(Node* n, POINT pt, bool keyboard) {
         AppendMenuW(m, MF_STRING, PM_SPLITV, L"좌우 분할\tCtrl+R");
         AppendMenuW(m, MF_STRING, PM_SPLITH, L"상하 분할\tCtrl+Shift+R");
         AppendMenuW(m, MF_STRING, PM_CLOSEPANE, L"Pane 닫기\tCtrl+W");
+        AppendMenuW(m, MF_STRING | (n->parent ? 0 : MF_GRAYED), PM_DETACH, L"이 Pane을 새 탭으로");
     }
     cm->QueryInterface(IID_PPV_ARGS(&g_cm3));   // 보내기·새로 만들기 하위 메뉴
     UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_main, nullptr);
@@ -2517,7 +2639,9 @@ static void ShowPaneMenu(Node* n, POINT pt, bool keyboard) {
     if (cmd >= PM_FIRST_SHELL && cmd <= PM_LAST_SHELL &&
         FAILED(cm->GetCommandString(cmd - PM_FIRST_SHELL, GCS_VERBW, nullptr, (LPSTR)verb, 64))) verb[0] = 0;
     // "열기"는 등록 여부와 상관없이 이 Pane 안에서 (SPEC §10)
-    bool inPlace = (!lstrcmpiW(verb, L"open") || !lstrcmpiW(verb, L"explore")) && OpenFolderInPlace(n);
+    // register.ps1이 폴더 기본 동작으로 등록하는 동사 "ExtendedExplorer"도 같다 (새 탭이 아니라 이 Pane에서)
+    bool inPlace = (!lstrcmpiW(verb, L"open") || !lstrcmpiW(verb, L"explore") || !lstrcmpiW(verb, L"ExtendedExplorer")) &&
+                   OpenFolderInPlace(n);
     if (cmd >= PM_FIRST_SHELL && cmd <= PM_LAST_SHELL && !inPlace) {
         CMINVOKECOMMANDINFOEX ici = { sizeof(ici) };
         ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE |
@@ -2539,6 +2663,7 @@ static void ShowPaneMenu(Node* n, POINT pt, bool keyboard) {
     case PM_SPLITV:    SplitFocus(DIR_V); break;
     case PM_SPLITH:    SplitFocus(DIR_H); break;
     case PM_CLOSEPANE: CloseFocusPane(); break;
+    case PM_DETACH:    DetachPane(n); break;
     }
 }
 
@@ -2693,7 +2818,7 @@ static const CmdGlyph kGlyphs[] = {
     { cmdSortBy, 0xE8CB, IC_N }, { cmdGroupBy, 0xE71D, IC_N }, { cmdAddColumns, 0xE710, IC_N }, { cmdSizeColumns, 0xE740, IC_N },
     { cmdHideSelected, 0xED1A, IC_N }, { cmdOptions, 0xE713, IC_N },
     { cmdSplitV, 1, IC_B }, { cmdSplitH, 2, IC_B }, { cmdClosePane, 3, IC_R },
-    { cmdNewWindow, 0xE78B, IC_B }, { cmdOpenPS, 0xE756, IC_B }, { cmdOpenCmd, 0xE756, IC_N }, { cmdClose, 0xE711, IC_N },
+    { cmdNewWindow, 0xE78B, IC_B }, { cmdOpenInExplorer, 0xE8DA, IC_Y }, { cmdOpenPS, 0xE756, IC_B }, { cmdOpenCmd, 0xE756, IC_N }, { cmdClose, 0xE711, IC_N },
     { cmdOptimize, 0xE9F5, IC_B }, { cmdCleanup, 0xE74D, IC_N }, { cmdFormat, 0xE7F8, IC_N }, { cmdEject, 0xE7E7, IC_N },
     { cmdRotateLeft, 0xE7AD, IC_B }, { cmdRotateRight, 0xE7AD, IC_B }, { cmdSetBackground, 0xE91B, IC_N },
 };
@@ -2995,6 +3120,7 @@ static bool RestoreSession() {
             std::wstring path = IniStr(sec.c_str(), (L"Path" + std::to_wstring(k)).c_str());
             PIDLIST_ABSOLUTE p = nullptr;
             if (path.empty() || FAILED(SHParseDisplayName(path.c_str(), nullptr, &p, 0, nullptr))) p = DefaultPidl();
+            if (NeedsExplorer(p)) { ILFree(p); p = DefaultPidl(); }   // 예전 세션의 제어판 등은 복원하지 않는다
             pidls.push_back(p);
         }
         Tab* t = new Tab;
@@ -3060,18 +3186,141 @@ static void SaveSettings() {
     SaveSession();
 }
 
+// ---- 실패하면 탐색기로 넘기기 (SPEC §10: 기본 파일 관리자가 폴더를 못 여는 일이 없게) ----------
+static ULONGLONG NowMs() {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    return (((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000;
+}
+
+// 같은 경로를 15초 안에 또 넘기려 하면 고리로 본다: 탐색기가 폴더 연결을 따라 다시 우리를 부르고,
+// 우리가 또 넘기고 … 를 끊는다. 기록은 설정 파일에 (프로세스가 매번 새로 뜨므로).
+static bool FallbackAllowed(const std::wstring& path, ULONGLONG now) {
+    std::wstring last = IniStr(L"Fallback", L"Path");
+    ULONGLONG t = _wcstoui64(IniStr(L"Fallback", L"Time").c_str(), nullptr, 10);
+    bool loop = !last.empty() && last == path && now >= t && now - t < 15000;
+    IniSet(L"Fallback", L"Path", path);
+    IniSet(L"Fallback", L"Time", std::to_wstring(now));
+    return !loop;
+}
+
+// 원래 탐색기(explorer.exe)로 연다. guard: 밖에서 넘겨받은 경로면 고리 검사 (고리면 넘기지 않고 알린다).
+// 앱 안에서 일부러 넘기는 것(제어판 클릭, "파일 탐색기에서 열기")은 고리가 아니므로 검사하지 않는다.
+static void OpenWithExplorer(const std::wstring& path, bool guard = true) {
+    if (guard && !FallbackAllowed(path, NowMs())) {
+        std::wstring msg = L"이 위치를 열 수 없습니다:\n" + path +
+                           L"\n\n파일 탐색기로 넘겼지만 다시 이 앱으로 돌아왔습니다.";
+        MessageBoxW(g_main, msg.c_str(), L"ExtendedExplorer", MB_ICONERROR);
+        return;
+    }
+    wchar_t exe[MAX_PATH];
+    GetWindowsDirectoryW(exe, MAX_PATH);
+    lstrcatW(exe, L"\\explorer.exe");
+    std::wstring arg = path.empty() ? L"" : L"\"" + path + L"\"";
+    ShellExecuteW(nullptr, L"open", exe, arg.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+// 다른 프로그램이 넘긴 경로를 새 탭으로 연다. 해석·Pane 생성이 안 되면 탐색기로 넘기고 false.
+// 이동이 나중에 실패하면 WM_APP_FALLBACK이 같은 일을 한다.
+static bool OpenExternal(const std::wstring& path) {
+    PIDLIST_ABSOLUTE p = nullptr;
+    if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &p, 0, nullptr)) || !p) { OpenWithExplorer(path); return false; }
+    if (NeedsExplorer(p)) { ILFree(p); OpenWithExplorer(path); return false; }   // 제어판 등: 탭을 만들지 않고 바로
+    Tab* t = NewTabAt((int)g_tabs.size(), p, true);
+    ILFree(p);
+    if (!t->focus->eb) {   // 셸 브라우저를 못 만듦
+        CloseTab((int)(std::find(g_tabs.begin(), g_tabs.end(), t) - g_tabs.begin()));
+        OpenWithExplorer(path);
+        return false;
+    }
+    if (!CurPidl(t->focus)) t->focus->external = path;   // 아직 이동 중이면 실패 알림을 기다린다
+    return true;
+}
+
+static void FallbackPane(Node* n) {
+    bool alive = false;
+    ForEachPane([&](Node* x) { if (x == n) alive = true; });
+    if (!alive || n->external.empty()) return;
+    std::wstring path = n->external;
+    n->external.clear();
+    if (n->tab && n->tab->root == n) {   // 넘겨받은 경로로 막 만든 탭 → 닫는다 (마지막 탭이면 창도)
+        auto it = std::find(g_tabs.begin(), g_tabs.end(), n->tab);
+        if (it != g_tabs.end()) CloseTab((int)(it - g_tabs.begin()));
+    }
+    OpenWithExplorer(path);
+}
+
+// 앱 안에서 탐색기에 맡길 가상 폴더로 가려다 취소됨: 탐색기로 연다.
+// 아직 아무 데도 가지 않은 새 탭(가운데 클릭으로 연 제어판 등)이면 빈 탭이 남지 않게 닫는다.
+static void PaneToExplorer(Node* n, std::wstring* name) {
+    OpenWithExplorer(*name, false);
+    delete name;
+    bool alive = false;
+    ForEachPane([&](Node* x) { if (x == n) alive = true; });
+    if (alive && !CurPidl(n) && n->tab && n->tab->root == n) {
+        auto it = std::find(g_tabs.begin(), g_tabs.end(), n->tab);
+        if (it != g_tabs.end()) CloseTab((int)(it - g_tabs.begin()));
+    }
+}
+
+// 파일 메뉴 "파일 탐색기에서 열기": 지금 보는 위치를 원래 탐색기로 (호환되지 않는 폴더에서 빠져나가기)
+static void OpenFocusInExplorer() {
+    PWSTR s = nullptr;
+    std::wstring name;
+    if (CurPidl(FocusNode()) && SUCCEEDED(SHGetNameFromIDList(CurPidl(FocusNode()), SIGDN_DESKTOPABSOLUTEPARSING, &s))) {
+        name = s;
+        CoTaskMemFree(s);
+    }
+    OpenWithExplorer(name, false);
+}
+
 // 다른 프로세스(폴더 열기)가 보낸 경로를 새 탭으로 열고 앞으로 가져온다
 static bool OpenFromOtherProcess(const COPYDATASTRUCT* cd) {
     if (!cd || cd->dwData != COPY_OPEN || cd->cbData < sizeof(wchar_t)) return false;
     std::wstring path((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t));
     path.resize(wcsnlen(path.c_str(), path.size()));
-    PIDLIST_ABSOLUTE p = nullptr;
-    if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &p, 0, nullptr))) p = DefaultPidl();
-    NewTab(p);
-    ILFree(p);
-    if (IsIconic(g_main)) ShowWindow(g_main, SW_RESTORE);
-    SetForegroundWindow(g_main);
-    return true;
+    if (OpenExternal(path)) {
+        if (IsIconic(g_main)) ShowWindow(g_main, SW_RESTORE);
+        SetForegroundWindow(g_main);
+    }
+    return true;   // 열었거나 탐색기로 넘겼다 → 보낸 쪽은 끝내도 된다
+}
+
+// ---- 세션 자동 저장 (SPEC §11) ----------------------------------------------------
+// 예전에는 정상 종료 때만 저장해서 앱이 죽거나 강제 종료되면 탭이 사라졌다. 몇 초마다
+// 상태 요약을 만들어 바뀌었을 때만 저장한다 (파일 쓰기는 바뀔 때만).
+static const UINT_PTR TIMER_SESSION = 2;
+static std::wstring g_savedSig;
+
+static std::wstring SessionSignature() {
+    std::wstring s = std::to_wstring(g_cur) + L"|" + std::to_wstring(g_restore) + std::to_wstring(g_sideOn) +
+                     L"," + std::to_wstring(g_sideW96) + L"," + std::to_wstring(g_infoMode) + L"," + std::to_wstring(g_infoW96);
+    WINDOWPLACEMENT wp = { sizeof(wp) };
+    if (g_main && GetWindowPlacement(g_main, &wp)) {
+        RECT& r = wp.rcNormalPosition;
+        s += L"|" + std::to_wstring(r.left) + L"," + std::to_wstring(r.top) + L"," + std::to_wstring(r.right) +
+             L"," + std::to_wstring(r.bottom) + L"," + std::to_wstring(wp.showCmd);
+    }
+    for (Tab* t : g_tabs) {
+        std::wstring layout;
+        std::vector<Node*> leaves;
+        SerializeTree(t->root, layout, leaves);
+        s += L"|" + layout + (t->fixedName ? t->name : L"");
+        for (Node* n : leaves) {
+            PWSTR p = nullptr;
+            if (CurPidl(n) && SUCCEEDED(SHGetNameFromIDList(CurPidl(n), SIGDN_DESKTOPABSOLUTEPARSING, &p))) { s += L";" + std::wstring(p); CoTaskMemFree(p); }
+            if (n == t->focus) s += L"*";
+        }
+    }
+    return s;
+}
+
+static void AutoSave() {
+    if (g_ini.empty() || g_tabs.empty()) return;   // 마지막 탭을 닫는 중이면 WM_DESTROY가 저장
+    std::wstring sig = SessionSignature();
+    if (sig == g_savedSig) return;
+    SaveSettings();
+    g_savedSig = sig;
 }
 
 // ---- 테마 (SPEC §12: 시스템 라이트/다크) --------------------------------------
@@ -3723,6 +3972,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
+        if (wp == TIMER_SESSION) { AutoSave(); return 0; }
         if (wp == TIMER_INFO) {   // 선택이 빠르게 바뀌는 동안(방향키) 썸네일을 매번 만들지 않는다
             KillTimer(h, TIMER_INFO);
             ComputeInfo();
@@ -3864,10 +4114,19 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_APP_INFO:      // 미리 보기 스레드의 결과
         ApplyInfoResult((InfoRes*)lp);
         return 0;
+    case WM_APP_FALLBACK:  // 넘겨받은 경로로 이동하지 못함 → 탐색기로
+        FallbackPane((Node*)wp);
+        return 0;
+    case WM_APP_TOEXPLORER:   // 제어판 등 가상 폴더 → 탐색기로
+        PaneToExplorer((Node*)wp, (std::wstring*)lp);
+        return 0;
     case WM_DESTROY:
+        KillTimer(h, TIMER_SESSION);
         StopPreview();         // 미리 보기 처리기(다른 프로세스)를 먼저 내린다
         StopPreviewThread();   // 그 스레드가 처리기를 내리고 끝날 때까지 기다린다
-        SaveSettings();    // 탭이 살아 있을 때 (마지막 탭을 닫아 끝나면 빈 세션)
+        // 탭이 살아 있을 때 저장 (마지막 탭을 닫아 끝나면 빈 세션). 시작하다가 탐색기로 넘기고
+        // 창을 띄우지 않은 채 닫는 경우는 저장하지 않는다 → 기존 세션을 빈 것으로 덮지 않게.
+        if (!g_starting) SaveSettings();
         DestroyRibbon();   // 리본 상태도 저장
         for (Tab* t : g_tabs) { FreeSubtree(t->root); if (t->icon) DestroyIcon(t->icon); delete t; }
         g_tabs.clear();
@@ -3913,6 +4172,28 @@ int main() {
     assert(t.root == c && !c->parent);
     FreePane(a);
 
+    {   // 탭 합치기: 다른 탭의 분할 트리 (x / y)를 c 오른쪽에 → c | (x / y), 모양·소속 확인 후 떼어내기
+        Tab t2;
+        Node* x = NewPane(&t2, nullptr);
+        t2.root = x;
+        Node* y = NewPane(&t2, nullptr);
+        InsertSplit(&t2, x, y, DIR_H);
+        Node* sub = t2.root;
+        GraftTree(&t, c, sub, DIR_V);
+        assert(!t.root->isPane && t.root->dir == DIR_V && t.root->a == c && t.root->b == sub && sub->parent == t.root);
+        assert(sub->dir == DIR_H && sub->a == x && sub->b == y && x->tab == &t && y->tab == &t && c->tab == &t);
+        std::vector<Node*> w;
+        CollectLeaves(t.root, w);
+        assert(w.size() == 3 && w[0] == c && w[1] == x && w[2] == y);
+        // 이 Pane을 새 탭으로: x를 떼면 c | y
+        sib = RemovePane(&t, x);
+        assert(sib == y && t.root->a == c && t.root->b == y && y->parent == t.root && !x->parent);
+        FreePane(x);
+        sib = RemovePane(&t, y);
+        assert(t.root == c && !c->parent);
+        FreePane(y);
+    }
+
     // 히스토리
     PIDLIST_ABSOLUTE A = nullptr, B = nullptr, C = nullptr;
     SHGetKnownFolderIDList(FOLDERID_ComputerFolder, 0, nullptr, &A);
@@ -3954,6 +4235,28 @@ int main() {
     assert(SR);
     ILFree(SR);
     assert(!BuildSearch(A, L""));
+
+    // 탐색기에 맡길 가상 폴더 판정
+    assert(NeedsExplorerName(L"::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0"));                    // 제어판
+    assert(NeedsExplorerName(L"::{A8A91A66-3A7D-4424-8D24-04E180695C7A}"));                       // 장치 및 프린터
+    assert(NeedsExplorerName(L"::{21EC2020-3AEA-1069-A2DD-08002B30309D}\\::{2227A280-3AEA-1069-A2DE-08002B30309D}"));   // 프린터
+    assert(!NeedsExplorerName(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));                      // 내 PC
+    assert(!NeedsExplorerName(L"::{645ff040-5081-101b-9f08-00aa002f954e}"));                      // 휴지통 (소문자도)
+    assert(!NeedsExplorerName(L"C:\\Windows") && !NeedsExplorerName(L"\\\\server\\share") && !NeedsExplorerName(L""));
+    {
+        PIDLIST_ABSOLUTE cp = nullptr;
+        assert(SUCCEEDED(SHParseDisplayName(L"::{26EE0668-A00A-44D7-9371-BEB064C98683}", nullptr, &cp, 0, nullptr)));
+        assert(NeedsExplorer(cp));                 // 실제 제어판 PIDL
+        ILFree(cp);
+        assert(!NeedsExplorer(A) && !NeedsExplorer(B) && !NeedsExplorer(C));   // 내 PC, 문서, 바탕 화면
+        PIDLIST_ABSOLUTE sr = BuildSearch(A, L"notepad");
+        PWSTR sn = nullptr;
+        SHGetNameFromIDList(sr, SIGDN_DESKTOPABSOLUTEPARSING, &sn);
+        printf("search results parsing name: %ls\n", sn ? sn : L"(null)");
+        assert(!NeedsExplorer(sr));                // 우리 검색 결과는 이 앱에서
+        CoTaskMemFree(sn);
+        ILFree(sr);
+    }
 
     // 리본: 보기 모드 구간
     assert(ViewCmd(FVM_ICON, 256) == cmdViewXL && ViewCmd(FVM_ICON, 96) == cmdViewL);
@@ -4117,24 +4420,64 @@ int main() {
         g_ini.clear();
     }
 
+    // 탐색기로 넘기기: 같은 경로를 15초 안에 다시 넘기면 고리로 보고 막는다
+    {
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        g_ini = std::wstring(tmp) + L"ee_selftest_fb.ini";
+        DeleteFileW(g_ini.c_str());
+        ULONGLONG t0 = 1000000;
+        assert(FallbackAllowed(L"C:\\가", t0));              // 처음
+        assert(!FallbackAllowed(L"C:\\가", t0 + 3000));      // 3초 뒤 같은 경로 = 고리
+        assert(FallbackAllowed(L"D:\\x", t0 + 4000));        // 다른 경로는 됨
+        assert(FallbackAllowed(L"D:\\x", t0 + 20000));       // 15초 지나면 다시 됨
+        assert(!FallbackAllowed(L"D:\\x", t0 + 21000));
+        DeleteFileW(g_ini.c_str());
+        g_ini.clear();
+    }
+
     ILFree(A); ILFree(B); ILFree(C);
     FreePane(c);
     printf("selftest ok\n");
     return 0;
 }
 #else
+// 파일 탐색기 창 안에서 폴더를 열면 (더블클릭·Enter) 탐색기가 기본 동작 = 우리를 부른다. 그때 앞에
+// 있는 창은 그 탐색기 창이므로, 폴더를 그 창에서 열게 돌려주고 우리는 뜨지 않는다.
+// 바탕화면(Progman/WorkerW)·다른 앱에서 연 폴더는 그대로 우리 창에서 연다.
+static bool NavigateExplorerWindow(const std::wstring& path) {
+    HWND fg = GetForegroundWindow();
+    wchar_t cls[32] = {};
+    if (path.empty() || !fg || !GetClassNameW(fg, cls, 32) || lstrcmpW(cls, L"CabinetWClass")) return false;
+    IShellWindows* sw = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&sw)))) return false;
+    bool ok = false;
+    long n = 0;
+    sw->get_Count(&n);
+    for (long i = 0; i < n && !ok; ++i) {
+        VARIANT v; VariantInit(&v); V_VT(&v) = VT_I4; V_I4(&v) = i;
+        IDispatch* d = nullptr;
+        if (sw->Item(v, &d) != S_OK || !d) continue;
+        IWebBrowser2* wb = nullptr;
+        if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&wb)))) {
+            SHANDLE_PTR h = 0;
+            if (SUCCEEDED(wb->get_HWND(&h)) && (HWND)h == fg) {
+                VARIANT url, empty; VariantInit(&empty); VariantInit(&url);
+                V_VT(&url) = VT_BSTR; V_BSTR(&url) = SysAllocString(path.c_str());
+                ok = SUCCEEDED(wb->Navigate2(&url, &empty, &empty, &empty, &empty));
+                VariantClear(&url);
+            }
+            wb->Release();
+        }
+        d->Release();
+    }
+    sw->Release();
+    return ok;
+}
+
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     g_inst = hi;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    if (FAILED(OleInitialize(nullptr))) return 1;   // STA + 드래그&드롭
-
-    WNDCLASSEXW wc = { sizeof(wc) };
-    wc.lpfnWndProc = PaneProc;
-    wc.hInstance = hi;
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.lpszClassName = kPaneClass;
-    g_paneAtom = RegisterClassExW(&wc);
-
     InitSettingsPath();
     LoadSettings();
 
@@ -4148,6 +4491,19 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
         else if (argv[i][0] != L'/' && path.empty()) path = argv[i];
     }
     if (argv) LocalFree(argv);
+    // 드라이브는 "C:\" 로 넘어오는데 CommandLineToArgvW가 \" 를 따옴표로 읽어 C:" 가 된다
+    if (!path.empty() && path.back() == L'"') { path.pop_back(); if (path.size() == 2 && path[1] == L':') path += L'\\'; }
+
+    // SPEC §10: 기본 파일 관리자가 뜨지 못하면 폴더를 원래 탐색기로라도 연다
+    if (FAILED(OleInitialize(nullptr))) { OpenWithExplorer(path); return 1; }   // STA + 드래그&드롭
+    if (!forceNew && NavigateExplorerWindow(path)) { OleUninitialize(); return 0; }
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = PaneProc;
+    wc.hInstance = hi;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = kPaneClass;
+    g_paneAtom = RegisterClassExW(&wc);
 
     // SPEC §11: 창 1개 = 프로세스 1개. 폴더 열기는 실행 중인 창의 새 탭으로 (설정)
     HWND other = FindWindowW(L"ExtendedExplorer", nullptr);
@@ -4176,7 +4532,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
                              nullptr, nullptr, hi, nullptr);
-    if (!g_main) return 1;
+    if (!g_main) { OpenWithExplorer(path); OleUninitialize(); return 1; }
     g_dpi = GetDpiForWindow(g_main);
 
     g_addrEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, g_main, nullptr, hi, nullptr);
@@ -4216,14 +4572,21 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
 
     // 세션 복원은 첫 창에서만 (두 번째 창까지 복원하면 탭이 겹친다). 열 폴더가 있으면 그 뒤에 새 탭.
     bool restored = !other && !forceNew && g_restore && RestoreSession();
-    PIDLIST_ABSOLUTE start = nullptr;
-    if (!path.empty()) SHParseDisplayName(path.c_str(), nullptr, &start, 0, nullptr);
-    if (!start && !restored) start = DefaultPidl();
-    if (start) { NewTab(start); ILFree(start); }
+    bool opened = true;
+    if (!path.empty()) opened = OpenExternal(path);   // 못 열면 탐색기로 넘겼다
+    else if (!restored) { PIDLIST_ABSOLUTE d = DefaultPidl(); NewTab(d); ILFree(d); }
+    if (!opened || g_tabs.empty() || !IsWindow(g_main)) {   // 탐색기가 대신 열었으니 이 창은 띄우지 않는다
+        if (IsWindow(g_main)) DestroyWindow(g_main);
+        OleUninitialize();
+        return 0;
+    }
 
     ShowWindow(g_main, show);
     UpdateWindow(g_main);
     if (Cur()) FocusPane(Cur()->focus);
+    g_starting = false;
+    g_savedSig = SessionSignature();
+    SetTimer(g_main, TIMER_SESSION, 5000, nullptr);   // 바뀐 게 있으면 5초 안에 저장 (강제 종료 대비)
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
