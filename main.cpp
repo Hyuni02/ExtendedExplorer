@@ -378,6 +378,18 @@ static void InsertSplit(Tab* t, Node* p, Node* np, int dir) {
     p->parent = s; np->parent = s;
 }
 
+static void SetTabOf(Node* n, Tab* t) {
+    if (n->isPane) { n->tab = t; return; }
+    SetTabOf(n->a, t);
+    SetTabOf(n->b, t);
+}
+
+// 탭 합치기: 다른 탭의 트리 sub를 at 옆에 통째로 붙인다 (분할 모양 그대로). sub의 Pane들은 t 소속이 된다.
+static void GraftTree(Tab* t, Node* at, Node* sub, int dir) {
+    InsertSplit(t, at, sub, dir);
+    SetTabOf(sub, t);
+}
+
 // p를 떼어내고 부모 Split을 형제로 치환한다. p는 해제하지 않는다. 형제를 돌려준다.
 static Node* RemovePane(Tab* t, Node* p) {
     Node* par = p->parent;
@@ -1439,6 +1451,40 @@ static void CloseTabsRight(int i) {
     if (curGone) SelectTab(i);
 }
 
+// 탭 j를 탭 i의 포커스 Pane 옆에 분할로 붙인다. Pane(브라우저·히스토리)은 그대로 옮겨지고
+// j 탭은 없어진다. i 탭이 선택되고 붙인 쪽 Pane에 포커스.
+static void MergeTab(int j, int i, int dir) {
+    int n = (int)g_tabs.size();
+    if (i == j || i < 0 || j < 0 || i >= n || j >= n) return;
+    Tab* src = g_tabs[j];
+    Tab* dst = g_tabs[i];
+    if (g_tabEditing == src || g_tabEditing == dst) EndTabRename(false, false);
+    if (Tab* c = Cur()) if (c != dst && c != src) ShowTree(c->root, false);
+    Node* f = src->focus;
+    GraftTree(dst, dst->focus, src->root, dir);
+    dst->focus = f;
+    g_tabs.erase(g_tabs.begin() + j);
+    if (src->icon) DestroyIcon(src->icon);
+    delete src;
+    g_cur = -1;   // 지운 탭을 SelectTab이 건드리지 않도록
+    SelectTab(j < i ? i - 1 : i);
+    InvalidateStrip();
+}
+
+// 합치기의 반대: Pane 하나를 떼어 바로 오른쪽 새 탭으로 (마지막 Pane이면 할 일 없음)
+static void DetachPane(Node* p) {
+    Tab* t = p->tab;
+    if (!t || !p->parent) return;
+    Node* sib = RemovePane(t, p);
+    if (t->focus == p) t->focus = FirstLeaf(sib);
+    Tab* nt = new Tab;
+    nt->root = nt->focus = p;
+    p->tab = nt;
+    UpdateTabInfo(t);
+    int ti = (int)(std::find(g_tabs.begin(), g_tabs.end(), t) - g_tabs.begin());
+    InsertTab(ti + 1, nt, true);
+}
+
 // ---- 탭 이름 바꾸기 (SPEC §5) -------------------------------------------------
 static RECT TabRc(int i);
 static RECT CloseRc(int i);
@@ -1489,8 +1535,22 @@ static void TabMenu(int i, POINT screen) {
     AppendMenuW(m, MF_STRING, 4, L"닫기(&C)\tCtrl+F4");
     AppendMenuW(m, MF_STRING | (n > 1 ? 0 : MF_GRAYED), 5, L"다른 탭 모두 닫기(&O)");
     AppendMenuW(m, MF_STRING | (i + 1 < n ? 0 : MF_GRAYED), 6, L"오른쪽 탭 모두 닫기(&R)");
+    // 다른 탭을 이 탭에 분할로 붙이기: 100+j = 오른쪽, 200+j = 아래
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    for (int dir = 0; dir < 2; ++dir) {
+        HMENU sub = CreatePopupMenu();
+        for (int j = 0; j < n; ++j) {
+            if (j == i) continue;
+            std::wstring s = g_tabs[j]->name;
+            for (size_t k = 0; (k = s.find(L'&', k)) != std::wstring::npos; k += 2) s.insert(k, 1, L'&');
+            AppendMenuW(sub, MF_STRING, (dir ? 200 : 100) + j, s.c_str());
+        }
+        AppendMenuW(m, MF_POPUP | (n > 1 ? 0 : MF_GRAYED), (UINT_PTR)sub,
+                    dir ? L"다른 탭을 아래에 붙이기(&B)" : L"다른 탭을 오른쪽에 붙이기(&S)");
+    }
     UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, 0, g_main, nullptr);
-    DestroyMenu(m);
+    DestroyMenu(m);   // 하위 메뉴도 같이 해제된다
+    if (cmd >= 100 && cmd < 300) { MergeTab(cmd % 100, i, cmd >= 200 ? DIR_H : DIR_V); return; }
     switch (cmd) {
     case 1: DuplicateTab(i); break;
     case 2: BeginTabRename(i); break;
@@ -2535,7 +2595,7 @@ static void RibbonExec(UINT id) {
 // ---- Pane 컨텍스트 메뉴 (SPEC §5, §6) ----------------------------------------
 // 셸 메뉴를 그대로 만들고 우리 항목만 끼운다: 항목 메뉴에 "새 탭에서 열기",
 // 빈 공간 메뉴 끝에 구분선 + 분할 명령.
-enum { PM_FIRST_SHELL = 1, PM_LAST_SHELL = 0x7EFF, PM_NEWTAB = 0x7F00, PM_SPLITV, PM_SPLITH, PM_CLOSEPANE };
+enum { PM_FIRST_SHELL = 1, PM_LAST_SHELL = 0x7EFF, PM_NEWTAB = 0x7F00, PM_SPLITV, PM_SPLITH, PM_CLOSEPANE, PM_DETACH };
 
 static void ShowPaneMenu(Node* n, POINT pt, bool keyboard) {
     IShellView* sv = PaneView(n);
@@ -2570,6 +2630,7 @@ static void ShowPaneMenu(Node* n, POINT pt, bool keyboard) {
         AppendMenuW(m, MF_STRING, PM_SPLITV, L"좌우 분할\tCtrl+R");
         AppendMenuW(m, MF_STRING, PM_SPLITH, L"상하 분할\tCtrl+Shift+R");
         AppendMenuW(m, MF_STRING, PM_CLOSEPANE, L"Pane 닫기\tCtrl+W");
+        AppendMenuW(m, MF_STRING | (n->parent ? 0 : MF_GRAYED), PM_DETACH, L"이 Pane을 새 탭으로");
     }
     cm->QueryInterface(IID_PPV_ARGS(&g_cm3));   // 보내기·새로 만들기 하위 메뉴
     UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_main, nullptr);
@@ -2602,6 +2663,7 @@ static void ShowPaneMenu(Node* n, POINT pt, bool keyboard) {
     case PM_SPLITV:    SplitFocus(DIR_V); break;
     case PM_SPLITH:    SplitFocus(DIR_H); break;
     case PM_CLOSEPANE: CloseFocusPane(); break;
+    case PM_DETACH:    DetachPane(n); break;
     }
 }
 
@@ -4109,6 +4171,28 @@ int main() {
     sib = RemovePane(&t, a);                   // c
     assert(t.root == c && !c->parent);
     FreePane(a);
+
+    {   // 탭 합치기: 다른 탭의 분할 트리 (x / y)를 c 오른쪽에 → c | (x / y), 모양·소속 확인 후 떼어내기
+        Tab t2;
+        Node* x = NewPane(&t2, nullptr);
+        t2.root = x;
+        Node* y = NewPane(&t2, nullptr);
+        InsertSplit(&t2, x, y, DIR_H);
+        Node* sub = t2.root;
+        GraftTree(&t, c, sub, DIR_V);
+        assert(!t.root->isPane && t.root->dir == DIR_V && t.root->a == c && t.root->b == sub && sub->parent == t.root);
+        assert(sub->dir == DIR_H && sub->a == x && sub->b == y && x->tab == &t && y->tab == &t && c->tab == &t);
+        std::vector<Node*> w;
+        CollectLeaves(t.root, w);
+        assert(w.size() == 3 && w[0] == c && w[1] == x && w[2] == y);
+        // 이 Pane을 새 탭으로: x를 떼면 c | y
+        sib = RemovePane(&t, x);
+        assert(sib == y && t.root->a == c && t.root->b == y && y->parent == t.root && !x->parent);
+        FreePane(x);
+        sib = RemovePane(&t, y);
+        assert(t.root == c && !c->parent);
+        FreePane(y);
+    }
 
     // 히스토리
     PIDLIST_ABSOLUTE A = nullptr, B = nullptr, C = nullptr;

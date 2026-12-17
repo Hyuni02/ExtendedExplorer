@@ -48,9 +48,11 @@ powershell -ExecutionPolicy Bypass -File register.ps1 -Unregister # 해제
 - 등록하면 exe를 `%LOCALAPPDATA%\Programs\ExtendedExplorer`에 복사하고, 폴더·드라이브의
   기본 동작(더블클릭)을 ExtendedExplorer로 바꿉니다. 새로 빌드한 뒤에는 다시 실행해야
   설치본이 갱신됩니다.
-- **바탕화면이나 다른 앱**에서 연 폴더 → ExtendedExplorer
+- **바탕화면이나 다른 앱**에서 연 폴더·드라이브, 바탕화면의 **휴지통** → ExtendedExplorer
+  (앱이 "open" 동사로 못 박아 여는 경우 포함)
 - **파일 탐색기 창 안**에서 연 폴더 → 그 탐색기 창에서 그대로 열림
 - 내 PC·제어판 같은 **가상 폴더**와, 앱이 띄우지 못한 폴더 → 파일 탐색기로 넘김
+- 앱이 `explorer.exe 경로`를 **직접 실행**하는 경우는 가로챌 수 없어 파일 탐색기로 열림
 - `Folder\shell\open`은 건드리지 않습니다. 이를 바꾸면 파일 탐색기 창이 "작업 중..."에서 멈춥니다.
 
 ## 설정
