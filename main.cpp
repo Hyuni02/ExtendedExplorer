@@ -10,7 +10,6 @@
 #include <shdispid.h>
 #include <shellapi.h>
 #include <shlwapi.h>
-#include <structuredquery.h>
 #include <uiribbon.h>
 #include <uiribbonpropertyhelpers.h>
 #include <propvarutil.h>
@@ -52,6 +51,7 @@ static const UINT WM_APP_NAV     = WM_APP + 4;   // wp=Node*, lp=PIDL(받는 쪽
 static const ULONG_PTR COPY_OPEN = 0x4545;       // WM_COPYDATA: 다른 프로세스가 폴더를 새 탭으로 열어 달라고 함
 static const UINT WM_APP_FALLBACK = WM_APP + 6;  // wp=Node*: 넘겨받은 경로를 못 열었다 → 탭을 닫고 탐색기로
 static const UINT WM_APP_TOEXPLORER = WM_APP + 7; // wp=Node*, lp=std::wstring*(파싱 이름, 받는 쪽이 delete): 가상 폴더 → 탐색기로
+static const UINT WM_APP_FIND    = WM_APP + 8;   // 찾기 막대: 포커스 Pane 목록이 바뀌었다 → 다시 찾기 (셸 콜백 밖에서)
 
 // ---- 탐색기에 맡길 가상 폴더 (SPEC §10) ---------------------------------------------
 // 제어판·장치 및 프린터·네트워크 연결 같은 셸 가상 폴더는 우리 Pane(ExplorerBrowser)에서 제대로
@@ -120,7 +120,6 @@ static struct PaletteInit { PaletteInit() { ApplyPalette(kLight); } } g_paletteI
 #define G_DOWN    L"\xE96E"
 #define G_RIGHT   L"\xE970"
 #define G_REFRESH L"\xE72C"
-#define G_SEARCH  L"\xE721"
 
 // ---- 트리 ------------------------------------------------------------------
 struct Tab;
@@ -141,9 +140,6 @@ struct Node {
     std::vector<PIDLIST_ABSOLUTE> hist;   // SPEC §14: travel log를 직접 관리
     int   hi = -1;                   // 현재 위치
     int   pend = -1;                 // 뒤로/앞으로로 가는 중인 인덱스
-    std::wstring query;              // 검색 상자 내용 (Pane별)
-    bool  searching = false;         // 검색 결과로 가는 중
-    PIDLIST_ABSOLUTE scope = nullptr;   // 검색 범위 (결과 안에서 다시 검색해도 원래 폴더 기준)
     std::wstring external;           // 다른 프로그램이 열라고 넘긴 경로. 첫 이동이 실패하면 탐색기로 넘긴다 (SPEC §10)
     // Split
     int   dir = DIR_V;
@@ -174,8 +170,32 @@ static int   g_tabDrag = -1;         // 드래그 중인 탭
 static bool  g_sideDrag = false;     // 사이드바 경계 드래그 중
 static int   g_hoverTab = -1, g_hoverPart = -1, g_hoverNav = 0;
 static HWND  g_lastFocus = nullptr;
-static HWND  g_addrEdit = nullptr, g_searchEdit = nullptr;
+static HWND  g_addrEdit = nullptr;
 static bool  g_addrEditing = false;
+// 찾기 막대 (Ctrl+F): 포커스 Pane 목록을 이름에 찾는 말이 들어간 항목만 보이게 거른다
+static HWND  g_findEdit = nullptr;
+static bool  g_findOn = false;
+static std::wstring g_filter;            // 지금 걸려 있는 필터 (비면 없음)
+static Node* g_filterPane = nullptr;     // 필터가 걸린 Pane (한 번에 하나: 포커스 Pane)
+static int   g_findCount = -1, g_findHover = 0;   // 보이는 항목 수 (-1 모름)
+static void FindQueue() { if (g_findOn && g_main) PostMessageW(g_main, WM_APP_FIND, 0, 0); }
+
+// ICommDlgBrowser::IncludeObject에서: 이 항목을 숨길까
+static bool FilterHides(Node* n, IShellView* sv, PCUITEMID_CHILD c) {
+    if (g_filter.empty() || n != g_filterPane || !sv || !c) return false;
+    bool hide = false;
+    IFolderView* fv = nullptr;
+    IShellFolder* sf = nullptr;
+    if (SUCCEEDED(sv->QueryInterface(IID_PPV_ARGS(&fv))) && SUCCEEDED(fv->GetFolder(IID_PPV_ARGS(&sf)))) {
+        STRRET sr;
+        wchar_t name[MAX_PATH];
+        if (SUCCEEDED(sf->GetDisplayNameOf(c, SHGDN_INFOLDER, &sr)) && SUCCEEDED(StrRetToBufW(&sr, c, name, MAX_PATH)))
+            hide = !StrStrIW(name, g_filter.c_str());
+    }
+    if (sf) sf->Release();
+    if (fv) fv->Release();
+    return hide;
+}
 static int   g_menuArrow = -1;       // 드롭다운이 열려 있는 브레드크럼 화살표
 static std::wstring g_status1, g_status2;
 // 사이드바 (창 전역, SPEC §4)
@@ -217,6 +237,7 @@ static void UpdateTabInfo(Tab* t);
 static void UpdateStatus();
 static void RibbonRefresh();
 static const UINT_PTR TIMER_INFO = 1;
+static const UINT_PTR TIMER_FIND = 3;   // 찾기 막대 입력이 멈추면 거른다 (키마다 목록을 다시 읽지 않게)
 static void ScheduleInfo() { if (g_main && g_infoMode) SetTimer(g_main, TIMER_INFO, 120, nullptr); }
 static void ComputeInfo();
 static void PaintInfo(HDC dc, RECT r);
@@ -262,7 +283,7 @@ struct Events : IExplorerBrowserEvents, IDispatch, IServiceProvider, ICommDlgBro
     // 주소 표시줄·사이드바·링크 등 어디서 가든, 탐색기에 맡길 가상 폴더면 이동을 취소하고 탐색기로
     IFACEMETHODIMP OnNavigationPending(PCIDLIST_ABSOLUTE p) {
         std::wstring name;
-        if (!pane || pane->searching || !NeedsExplorer(p, &name)) return S_OK;
+        if (!pane || !NeedsExplorer(p, &name)) return S_OK;
         pane->external.clear();   // 실패 처리(WM_APP_FALLBACK)와 겹치지 않게
         PostMessageW(g_main, WM_APP_TOEXPLORER, (WPARAM)pane, (LPARAM)new std::wstring(name));
         return E_FAIL;            // 이동 취소
@@ -275,7 +296,6 @@ struct Events : IExplorerBrowserEvents, IDispatch, IServiceProvider, ICommDlgBro
     IFACEMETHODIMP OnNavigationFailed(PCIDLIST_ABSOLUTE) {
         if (pane) {
             pane->pend = -1;
-            pane->searching = false;
             if (!pane->external.empty()) PostMessageW(g_main, WM_APP_FALLBACK, (WPARAM)pane, 0);   // 콜백 밖에서
         }
         return S_OK;
@@ -289,6 +309,7 @@ struct Events : IExplorerBrowserEvents, IDispatch, IServiceProvider, ICommDlgBro
             (id == DISPID_SELECTIONCHANGED || id == DISPID_CONTENTSCHANGED || id == DISPID_FILELISTENUMDONE ||
              id == DISPID_VIEWMODECHANGED))
             UpdateStatus();
+        if (pane && pane == FocusNode() && id == DISPID_FILELISTENUMDONE) FindQueue();
         return S_OK;
     }
     // IServiceProvider: ExplorerBrowser가 사이트에서 ICommDlgBrowser를 찾는다
@@ -305,7 +326,7 @@ struct Events : IExplorerBrowserEvents, IDispatch, IServiceProvider, ICommDlgBro
         return OpenFolderInPlace(pane) ? S_OK : S_FALSE;
     }
     IFACEMETHODIMP OnStateChange(IShellView*, ULONG) { return S_OK; }
-    IFACEMETHODIMP IncludeObject(IShellView*, PCUITEMID_CHILD) { return S_OK; }
+    IFACEMETHODIMP IncludeObject(IShellView* sv, PCUITEMID_CHILD c) { return FilterHides(pane, sv, c) ? S_FALSE : S_OK; }
 };
 
 static LRESULT CALLBACK ViewSubProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
@@ -324,8 +345,6 @@ static void OnPaneNavigated(Node* n, PCIDLIST_ABSOLUTE p) {
         n->hi = (int)n->hist.size() - 1;
     }
     n->pend = -1;
-    if (n->searching) n->searching = false;
-    else n->query.clear();              // 검색 결과를 벗어나면 검색어도 지운다 (Win10)
     n->external.clear();                // 넘겨받은 경로가 열렸다 → 더는 탐색기로 넘길 일 없음
     if (n->tab && n->tab->focus == n) UpdateTabInfo(n->tab);
 }
@@ -445,11 +464,37 @@ static RECT Client() { RECT rc = {}; if (g_main) GetClientRect(g_main, &rc); ret
 static int StripTop() { return g_ribbonH; }
 static int NavTop()   { return StripTop() + StripH(); }
 
+static int FindH() { return g_findOn ? S(36) : 0; }
 static RECT BodyRc() {
     RECT rc = Client();
     rc.top = min(rc.bottom, (LONG)(NavTop() + NavH()));
-    rc.bottom = max(rc.top, rc.bottom - StatusH());
+    rc.bottom = max(rc.top, rc.bottom - StatusH() - FindH());
     return rc;
+}
+// 찾기 막대: 본문과 상태 표시줄 사이 (Firefox 배치). [상자][n개 항목] ... [✕]
+static RECT FindRc() {
+    RECT r = Client();
+    r.bottom = max(r.top, r.bottom - StatusH());
+    r.top = max(BodyRc().bottom, r.bottom - FindH());
+    return r;
+}
+enum { FH_NONE = 0, FH_CLOSE, FH_BOX };
+static RECT FindPartRc(int k) {
+    RECT f = FindRc(), r = { 0, f.top + S(5), 0, f.bottom - S(5) };
+    if (k == FH_BOX) { r.left = f.left + S(10);  r.right = r.left + S(260); }
+    else             { r.left = f.right - S(40); r.right = f.right - S(10); }
+    return r;
+}
+static RECT FindCountRc() {
+    RECT r = FindPartRc(FH_BOX);
+    r.left = r.right + S(10);
+    r.right = max(r.left, FindPartRc(FH_CLOSE).left - S(4));
+    return r;
+}
+static int HitFind(POINT pt) {
+    if (!g_findOn) return FH_NONE;
+    for (int k = FH_CLOSE; k <= FH_BOX; ++k) { RECT r = FindPartRc(k); if (PtInRect(&r, pt)) return k; }
+    return FH_NONE;
 }
 // 사이드바를 Win10 탐색 창과 같은 위치로: 루트 아이콘이 왼쪽에서 35px, 한 단계 들여쓰기 7px (100% 기준 실측)
 static int SidePad()    { return S(8); }
@@ -491,14 +536,8 @@ static RECT NavBtnRc(int k) {   // 0 뒤로, 1 앞으로, 2 최근 위치, 3 위
     RECT r = { S(x0[k]), NavTop() + S(5), S(x1[k]), NavTop() + NavH() - S(5) };
     return r;
 }
-static RECT SearchRc() {
-    RECT c = Client();
-    int w = min(S(240), max(S(120), (int)c.right / 4));
-    RECT r = { c.right - S(8) - w, NavTop() + S(5), c.right - S(8), NavTop() + NavH() - S(5) };
-    return r;
-}
 static RECT AddrRc() {
-    RECT r = { S(116), NavTop() + S(5), max(S(116), (int)SearchRc().left - S(8)), NavTop() + NavH() - S(5) };
+    RECT r = { S(116), NavTop() + S(5), max(S(116), (int)Client().right - S(8)), NavTop() + NavH() - S(5) };
     return r;
 }
 static RECT RefreshRc() {
@@ -551,8 +590,11 @@ static void PlaceEdit(HWND e, RECT box, int padL, int padR) {
 
 static void Relayout() {
     if (!g_main) return;
-    if (g_searchEdit) PlaceEdit(g_searchEdit, SearchRc(), S(6), S(28));
     if (g_addrEdit)   PlaceEdit(g_addrEdit, AddrRc(), S(6), S(30));
+    if (g_findEdit) {
+        PlaceEdit(g_findEdit, FindPartRc(FH_BOX), S(6), S(6));
+        ShowWindow(g_findEdit, g_findOn ? SW_SHOWNA : SW_HIDE);
+    }
     if (g_treeWnd) {
         RECT s = SideRc();
         s.left = min(s.right, s.left + SidePad());   // 왼쪽 여백 (WM_PAINT가 트리 배경색으로 칠함)
@@ -625,12 +667,12 @@ static Node* NewPane(Tab* t, PCIDLIST_ABSOLUTE pidl) {
 }
 
 static void FreePane(Node* n) {
+    if (g_filterPane == n) g_filterPane = nullptr;
     HookView(n, nullptr);
     if (n->ev) { n->ev->pane = nullptr; if (n->eb) n->eb->Unadvise(n->cookie); n->ev->Release(); }
     if (n->eb) { IUnknown_SetSite(n->eb, nullptr); n->eb->Destroy(); n->eb->Release(); }
     if (n->host) DestroyWindow(n->host);
     for (PIDLIST_ABSOLUTE p : n->hist) ILFree(p);
-    ILFree(n->scope);
     delete n;
 }
 
@@ -840,11 +882,7 @@ static void UpdateTabInfo(Tab* t) {
     BuildCrumbs(p);
     LayoutCrumbs();
     InvalidateNav();
-    if (g_searchEdit) {
-        std::wstring cue = L"검색: " + t->name;
-        SendMessageW(g_searchEdit, EM_SETCUEBANNER, TRUE, (LPARAM)cue.c_str());
-        if (GetFocus() != g_searchEdit) SetWindowTextW(g_searchEdit, t->focus->query.c_str());
-    }
+    FindQueue();   // 포커스 Pane이 바뀌었거나 이동했다
     UpdateStatus();
 }
 
@@ -1174,65 +1212,75 @@ static void CommitAddr() {
     SetFocus(g_addrEdit);
 }
 
-// SPEC §7: SearchFolder. 검색어는 탐색기 검색 상자와 같은 구문 해석기(AQS)로 조건을 만든다.
-// search-ms: URL은 셸이 기본 탐색기로 넘겨 버리므로 쓰지 않는다.
-static PIDLIST_ABSOLUTE BuildSearch(PCIDLIST_ABSOLUTE scope, const std::wstring& q) {
-    PIDLIST_ABSOLUTE out = nullptr;
-    IQueryParserManager* qpm = nullptr;
-    IQueryParser* qp = nullptr;
-    IQuerySolution* qs = nullptr;
-    ICondition* cond = nullptr;
-    ICondition* res = nullptr;
-    ISearchFolderItemFactory* sf = nullptr;
-    IShellItemArray* arr = nullptr;
-    SYSTEMTIME now;
-    GetLocalTime(&now);
-    if (scope && !q.empty() &&
-        SUCCEEDED(CoCreateInstance(__uuidof(QueryParserManager), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&qpm))) &&
-        SUCCEEDED(qpm->CreateLoadedParser(L"SystemIndex", LOCALE_USER_DEFAULT, IID_PPV_ARGS(&qp))) &&
-        SUCCEEDED(qpm->InitializeOptions(FALSE, TRUE, qp)) &&
-        SUCCEEDED(qp->Parse(q.c_str(), nullptr, &qs)) &&
-        SUCCEEDED(qs->GetQuery(&cond, nullptr)) && cond &&
-        SUCCEEDED(qs->Resolve(cond, SQRO_DONT_SPLIT_WORDS, &now, &res)) &&
-        SUCCEEDED(CoCreateInstance(CLSID_SearchFolderItemFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sf))) &&
-        SUCCEEDED(SHCreateShellItemArrayFromIDLists(1, &scope, &arr))) {
-        std::wstring name = L"\"" + q + L"\" 검색 결과";
-        sf->SetDisplayName(name.c_str());
-        sf->SetScope(arr);
-        sf->SetCondition(res);
-        sf->GetIDList(&out);
-    }
-    if (arr) arr->Release();
-    if (sf) sf->Release();
-    if (res) res->Release();
-    if (cond) cond->Release();
-    if (qs) qs->Release();
-    if (qp) qp->Release();
-    if (qpm) qpm->Release();
-    return out;
+// ---- 찾기 막대 (Ctrl+F) ----------------------------------------------------
+// 검색(Ctrl+E)은 하위 폴더까지 뒤지는 결과 화면으로 간다. 찾기는 지금 목록에서 이름에 찾는 말이
+// 들어간 항목만 남긴다 (ICommDlgBrowser::IncludeObject → FilterHides). 막대를 닫으면 다시 전부 보인다.
+static void InvalidateFind() { if (g_main && g_findOn) { RECT r = FindRc(); InvalidateRect(g_main, &r, FALSE); } }
+
+static void RefreshView(Node* n) {
+    if (IShellView* sv = PaneView(n)) { sv->Refresh(); sv->Release(); }
 }
 
-static void DoSearch() {
-    Node* n = FocusNode();
-    std::wstring q = EditText(g_searchEdit);
-    if (!n || q.empty() || !CurPidl(n)) return;
-    if (n->query.empty() || !n->scope) {      // 결과 화면이 아니면 지금 폴더가 범위
-        ILFree(n->scope);
-        n->scope = ILCloneFull(CurPidl(n));
+// 입력(타이머)·포커스 Pane 변경·막대 열고 닫기 때 필터를 맞춘다. 바뀐 Pane만 다시 읽는다.
+static void ApplyFilter() {
+    std::wstring q = g_findOn ? EditText(g_findEdit) : std::wstring();
+    Node* n = q.empty() ? nullptr : FocusNode();
+    if (q == g_filter && n == g_filterPane) return;
+    Node* old = g_filterPane;
+    g_filter = q;
+    g_filterPane = n;
+    g_findCount = -1;
+    if (old && old != n) RefreshView(old);   // 필터가 풀린 Pane
+    if (n) RefreshView(n);
+    InvalidateFind();
+}
+
+// 목록을 다 읽은 뒤(WM_APP_FIND): 보이는 항목 수
+static void UpdateFindCount() {
+    int c = -1;
+    IShellView* sv = g_filterPane ? PaneView(g_filterPane) : nullptr;
+    IFolderView* fv = nullptr;
+    if (sv && SUCCEEDED(sv->QueryInterface(IID_PPV_ARGS(&fv)))) {
+        fv->ItemCount(SVGIO_ALLVIEW, &c);
+        fv->Release();
     }
-    PIDLIST_ABSOLUTE p = BuildSearch(n->scope, q);
-    if (!p) return;
-    n->query = q;
-    n->searching = true;
-    Navigate(n, p);
-    ILFree(p);
+    if (sv) sv->Release();
+    if (c != g_findCount) { g_findCount = c; InvalidateFind(); }
+}
+
+static void OpenFind() {
+    if (!g_findOn) { g_findOn = true; Relayout(); }
+    SetFocus(g_findEdit);
+    SendMessageW(g_findEdit, EM_SETSEL, 0, -1);
+    ApplyFilter();   // 다시 열면 남아 있던 말로 바로 거른다
+}
+
+static void CloseFind() {
+    if (!g_findOn) return;
+    KillTimer(g_main, TIMER_FIND);
+    g_findOn = false;
+    g_findHover = FH_NONE;
+    ApplyFilter();   // 전부 다시 보이게
+    Relayout();
+    if (Node* n = FocusNode()) FocusPane(n);
 }
 
 static void EndTabRename(bool commit, bool refocus = true);
 
-// id: 1 주소, 2 검색, 3 탭 이름
+// id: 1 주소, 3 탭 이름, 4 찾기
 static LRESULT CALLBACK EditSubProc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
     bool addr = (id == 1);
+    if (id == 4) {   // Enter: 바로 거르고 목록으로, Esc: 닫기
+        if (m == WM_KEYDOWN && wp == VK_RETURN) {
+            KillTimer(g_main, TIMER_FIND);
+            ApplyFilter();
+            if (Node* n = FocusNode()) FocusPane(n);
+            return 0;
+        }
+        if (m == WM_KEYDOWN && wp == VK_ESCAPE) { CloseFind(); return 0; }
+        if (m == WM_CHAR && (wp == L'\r' || wp == 27)) return 0;
+        return DefSubclassProc(h, m, wp, lp);
+    }
     if (id == 3) {
         if (m == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_ESCAPE)) { EndTabRename(wp == VK_RETURN); return 0; }
         if (m == WM_CHAR && (wp == L'\r' || wp == 27)) return 0;
@@ -1241,15 +1289,8 @@ static LRESULT CALLBACK EditSubProc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_P
     }
     switch (m) {
     case WM_KEYDOWN:
-        if (wp == VK_RETURN) { if (addr) CommitAddr(); else DoSearch(); return 0; }
-        if (wp == VK_ESCAPE) {
-            if (addr) EndAddrEdit(true);
-            else {
-                SetWindowTextW(h, L"");
-                if (FocusNode()) { FocusNode()->query.clear(); FocusPane(FocusNode()); }
-            }
-            return 0;
-        }
+        if (wp == VK_RETURN) { if (addr) CommitAddr(); return 0; }
+        if (wp == VK_ESCAPE) { if (addr) EndAddrEdit(true); return 0; }
         break;
     case WM_CHAR:
         if (wp == L'\r' || wp == 27) return 0;   // 경고음 방지
@@ -1259,11 +1300,6 @@ static LRESULT CALLBACK EditSubProc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_P
         break;
     }
     return DefSubclassProc(h, m, wp, lp);
-}
-
-static void FocusSearch() {
-    SetFocus(g_searchEdit);
-    SendMessageW(g_searchEdit, EM_SETSEL, 0, -1);
 }
 
 // ---- 탭 -------------------------------------------------------------------
@@ -1642,8 +1678,8 @@ static bool HandleKey(const MSG& m) {
         }
         case 'N':    if (shift) return false; NewWindow(); return true;
         case 'L':    BeginAddrEdit(); return true;
-        case 'E':    if (shift) { ExpandTreeTo(CurPidl(f)); return true; } FocusSearch(); return true;
-        case 'F':    FocusSearch(); return true;
+        case 'E':    if (shift) { ExpandTreeTo(CurPidl(f)); return true; } OpenFind(); return true;
+        case 'F':    OpenFind(); return true;
         }
         if (vk >= '1' && vk <= '8' && !shift) { SelectTab(vk - '1'); return true; }
         return false;
@@ -1660,7 +1696,7 @@ static bool HandleKey(const MSG& m) {
     }
     switch (vk) {
     case VK_F4:   if (shift) return false; BeginAddrEdit(); return true;
-    case VK_F3:   if (shift) return false; FocusSearch(); return true;
+    case VK_F3:   if (shift) return false; OpenFind(); return true;
     case VK_F6:   CyclePane(shift ? -1 : 1); return true;
     case VK_F5:   if (shift) return false; Refresh(f); return true;
     case VK_BACK: if (shift || FocusInEdit()) return false; GoHist(f, -1); return true;
@@ -1808,15 +1844,13 @@ static void PaintStrip(HDC dc, RECT all) {
 }
 
 // ---- 네비게이션 바 (Win10 외형) ---------------------------------------------
-enum { HN_NONE = 0, HN_BACK, HN_FWD, HN_HIST, HN_UP, HN_REFRESH, HN_ADDR, HN_SEARCH,
+enum { HN_NONE = 0, HN_BACK, HN_FWD, HN_HIST, HN_UP, HN_REFRESH, HN_ADDR,
        HN_CRUMB = 100, HN_ARROW = 200 };
 
 static int HitNav(POINT pt) {
     if (pt.y < NavTop() || pt.y >= NavTop() + NavH()) return HN_NONE;
     for (int k = 0; k < 4; ++k) { RECT r = NavBtnRc(k); if (PtInRect(&r, pt)) return HN_BACK + k; }
-    RECT r = SearchRc();
-    if (PtInRect(&r, pt)) return HN_SEARCH;
-    r = AddrRc();
+    RECT r = AddrRc();
     if (!PtInRect(&r, pt)) return HN_NONE;
     if (g_addrEditing) return HN_ADDR;
     r = RefreshRc();
@@ -1872,12 +1906,6 @@ static void PaintNav(HDC dc, RECT all) {
         if (g_hoverNav == HN_REFRESH) FillRc(dc, rr, C_HOT);
         Glyph(dc, rr, G_REFRESH, g_glyphSm, C_TEXT);
     }
-    // 검색 상자 (Win10: 주소 표시줄 오른쪽에 분리)
-    RECT sr = SearchRc();
-    FillRc(dc, sr, C_BOX);
-    FrameRc(dc, sr, C_BORDER);
-    RECT gr = sr; gr.left = gr.right - S(28);
-    Glyph(dc, gr, G_SEARCH, g_glyphSm, C_DIM);
 }
 
 static void PaintStatus(HDC dc, RECT r) {
@@ -1889,6 +1917,25 @@ static void PaintStatus(HDC dc, RECT r) {
     GetTextExtentPoint32W(dc, g_status1.c_str(), (int)g_status1.size(), &sz);
     t.left += sz.cx + S(28);
     DrawTextW(dc, g_status2.c_str(), -1, &t, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+static void PaintFind(HDC dc, RECT r) {
+    FillRc(dc, r, C_ACTIVE);
+    RECT line = r; line.bottom = line.top + 1;
+    FillRc(dc, line, C_SEP);
+    bool on = !g_filter.empty() && g_findCount >= 0, none = on && g_findCount == 0;
+    RECT box = FindPartRc(FH_BOX);
+    FillRc(dc, box, C_BOX);
+    FrameRc(dc, box, none ? RGB(232, 17, 35) : C_BORDER);
+    wchar_t s[64] = L"";
+    if (none) lstrcpyW(s, L"결과 없음");
+    else if (on) wsprintfW(s, L"%d개 항목", g_findCount);
+    RECT c = FindCountRc();
+    SetTextColor(dc, none ? C_DIM : C_TEXT);
+    DrawTextW(dc, s, -1, &c, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT b = FindPartRc(FH_CLOSE);
+    if (g_findHover == FH_CLOSE) FillRc(dc, b, C_HOT);
+    Glyph(dc, b, L"\xE711", g_glyphSm, C_TEXT);   // 닫기
 }
 
 // SPEC §5: 탭 툴팁 = 포커스 Pane 전체 경로. 도구 영역을 마우스 아래 탭으로 옮기고 다시 띄운다.
@@ -1931,7 +1978,6 @@ static void OnNavClick(int hit) {
     case HN_UP:      GoUp(f); return;
     case HN_REFRESH: Refresh(f); return;
     case HN_ADDR:    BeginAddrEdit(); return;
-    case HN_SEARCH:  FocusSearch(); return;
     }
     if (hit >= HN_ARROW) { CrumbMenu(hit - HN_ARROW); return; }
     if (hit >= HN_CRUMB) {
@@ -3912,7 +3958,7 @@ static void MakeFonts() {
     SelectObject(dc, of);
     ReleaseDC(nullptr, dc);
     if (g_addrEdit)   SendMessageW(g_addrEdit, WM_SETFONT, (WPARAM)g_font, TRUE);
-    if (g_searchEdit) SendMessageW(g_searchEdit, WM_SETFONT, (WPARAM)g_font, TRUE);
+    if (g_findEdit)   SendMessageW(g_findEdit, WM_SETFONT, (WPARAM)g_font, TRUE);
     if (g_tabEdit)    SendMessageW(g_tabEdit, WM_SETFONT, (WPARAM)g_font, TRUE);
 }
 
@@ -3949,6 +3995,12 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         break;
     }
+    case WM_COMMAND:
+        if ((HWND)lp == g_findEdit && lp && HIWORD(wp) == EN_CHANGE) { SetTimer(h, TIMER_FIND, 150, nullptr); return 0; }
+        break;
+    case WM_APP_FIND:   // 포커스 Pane이 바뀌었거나 목록을 다 읽었다
+        if (g_findOn) { ApplyFilter(); UpdateFindCount(); }
+        return 0;
     case WM_APP_ENDTAB:
         if (g_tabEditing && GetFocus() != g_tabEdit) EndTabRename(true, false);
         return 0;
@@ -3967,12 +4019,14 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         Buffered(dc, RECT{ 0, StripTop(), Client().right, StripTop() + StripH() }, PaintStrip);
         Buffered(dc, RECT{ 0, NavTop(), Client().right, NavTop() + NavH() }, PaintNav);
         Buffered(dc, StatusRc(), PaintStatus);
+        if (g_findOn) Buffered(dc, FindRc(), PaintFind);
         if (g_infoMode) Buffered(dc, InfoRc(), PaintInfo);
         EndPaint(h, &ps);
         return 0;
     }
     case WM_TIMER:
         if (wp == TIMER_SESSION) { AutoSave(); return 0; }
+        if (wp == TIMER_FIND) { KillTimer(h, TIMER_FIND); ApplyFilter(); return 0; }
         if (wp == TIMER_INFO) {   // 선택이 빠르게 바뀌는 동안(방향키) 썸네일을 매번 만들지 않는다
             KillTimer(h, TIMER_INFO);
             ComputeInfo();
@@ -3993,7 +4047,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 SetCursor(LoadCursor(nullptr, s->dir == DIR_V ? IDC_SIZEWE : IDC_SIZENS));
                 return TRUE;
             }
-            if (HitNav(pt) == HN_ADDR || HitNav(pt) == HN_SEARCH) { SetCursor(LoadCursor(nullptr, IDC_IBEAM)); return TRUE; }
+            if (HitNav(pt) == HN_ADDR || HitFind(pt) == FH_BOX) { SetCursor(LoadCursor(nullptr, IDC_IBEAM)); return TRUE; }
         }
         break;
     case WM_LBUTTONDOWN: {
@@ -4008,6 +4062,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (int hit = HitNav(pt)) { OnNavClick(hit); return 0; }
+        switch (HitFind(pt)) {
+        case FH_CLOSE: CloseFind(); return 0;
+        case FH_BOX:   SetFocus(g_findEdit); return 0;
+        }
         BeginSplitDrag(pt);
         return 0;
     }
@@ -4050,12 +4108,14 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         int part, i = HitStrip(pt, &part);
         SetHover(i, part, HitNav(pt));
+        if (int fh = HitFind(pt); fh != g_findHover) { g_findHover = fh; InvalidateFind(); }
         TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, h, 0 };
         TrackMouseEvent(&tme);
         return 0;
     }
     case WM_MOUSELEAVE:
         SetHover(-1, PART_NONE, HN_NONE);
+        if (g_findHover) { g_findHover = FH_NONE; InvalidateFind(); }
         return 0;
     case WM_LBUTTONUP:
         if (GetCapture() == h) ReleaseCapture();
@@ -4212,11 +4272,6 @@ int main() {
     c->pend = 0; OnPaneNavigated(c, A);
     OnPaneNavigated(c, C);                     // 새 이동: 앞쪽(B) 버림
     assert(c->hist.size() == 2 && c->hi == 1 && ILIsEqual(c->hist[1], C));
-    // 검색어는 검색 결과를 벗어나면 지워진다
-    c->query = L"x"; c->searching = true; OnPaneNavigated(c, A);
-    assert(c->query == L"x");
-    OnPaneNavigated(c, B);
-    assert(c->query.empty());
 
     // 브레드크럼: 바탕 화면부터 문서까지
     BuildCrumbs(B);
@@ -4226,15 +4281,6 @@ int main() {
     assert(FitCrumbs({ 18, 50, 50, 50 }, 168) == 1);   // 다 들어감
     assert(FitCrumbs({ 18, 50, 50, 50 }, 118) == 2);   // 앞 하나 숨김
     assert(FitCrumbs({ 18, 50, 50, 50 }, 10) == 3);    // 마지막은 남긴다
-
-    // 검색 폴더: 우리 브라우저가 열 수 있는 PIDL이 나와야 한다 (한글·AQS 포함)
-    PIDLIST_ABSOLUTE SR = BuildSearch(A, L"notepad");
-    assert(SR);
-    ILFree(SR);
-    SR = BuildSearch(A, L"메모 kind:folder");
-    assert(SR);
-    ILFree(SR);
-    assert(!BuildSearch(A, L""));
 
     // 탐색기에 맡길 가상 폴더 판정
     assert(NeedsExplorerName(L"::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0"));                    // 제어판
@@ -4249,13 +4295,6 @@ int main() {
         assert(NeedsExplorer(cp));                 // 실제 제어판 PIDL
         ILFree(cp);
         assert(!NeedsExplorer(A) && !NeedsExplorer(B) && !NeedsExplorer(C));   // 내 PC, 문서, 바탕 화면
-        PIDLIST_ABSOLUTE sr = BuildSearch(A, L"notepad");
-        PWSTR sn = nullptr;
-        SHGetNameFromIDList(sr, SIGDN_DESKTOPABSOLUTEPARSING, &sn);
-        printf("search results parsing name: %ls\n", sn ? sn : L"(null)");
-        assert(!NeedsExplorer(sr));                // 우리 검색 결과는 이 앱에서
-        CoTaskMemFree(sn);
-        ILFree(sr);
     }
 
     // 리본: 보기 모드 구간
@@ -4536,9 +4575,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     g_dpi = GetDpiForWindow(g_main);
 
     g_addrEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, g_main, nullptr, hi, nullptr);
-    g_searchEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, g_main, nullptr, hi, nullptr);
     SetWindowSubclass(g_addrEdit, EditSubProc, 1, 0);
-    SetWindowSubclass(g_searchEdit, EditSubProc, 2, 0);
+    g_findEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, g_main, nullptr, hi, nullptr);
+    SetWindowSubclass(g_findEdit, EditSubProc, 4, 0);
+    SendMessageW(g_findEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"이 폴더에서 찾기");
     SHAutoComplete(g_addrEdit, SHACF_FILESYS_DIRS);
     WNDCLASSEXW pc = { sizeof(pc) };   // 미리 보기 창 (처리기 / 텍스트가 들어감)
     pc.lpfnWndProc = PreviewHostProc;
